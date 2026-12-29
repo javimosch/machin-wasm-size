@@ -1,0 +1,6 @@
+six.mfl
+six.o
+six.wasm
+six-stripped.wasm
+six-opt.wasm
+rustrival/target/

@@ -1,0 +1,2 @@
+build flags applied via RUSTFLAGS in bench script:
+-C target-feature=+simd128 -C link-args=--stack-first -C link-args=-zstack-size=1048576

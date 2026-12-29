@@ -1,0 +1,206 @@
+// kernels.src — the four non-hash workloads, freestanding-safe. Each kernel
+// is an independent clean-room implementation of the workload class named in
+// the public benchmark contract (RFC 4180 CSV scanning/folding, multi-needle
+// longest-match search, NDJSON record folding).
+
+// fnv1a fold helper inlined in kernels.
+
+// csv_count(mem ptr dp, len): count RFC 4180 records. Quoted fields may
+// embed newlines; a record ends at LF outside quotes. Returns row count.
+export func csv_count(dp, len) {
+    mem := 0
+    rows := 0
+    inq := 0
+    i := 0
+    hasdata := 0
+    for i < len {
+        c := peek_u8(dp, i)
+        if inq == 1 {
+            if c == 34 {
+                if i + 1 < len && peek_u8(dp, i + 1) == 34 {
+                    i = i + 1
+                } else {
+                    inq = 0
+                }
+            }
+        } else {
+            if c == 34 {
+                inq = 1
+            }
+            if c == 10 {
+                rows = rows + 1
+                hasdata = 0
+            } else {
+                if c != 13 { hasdata = 1 }
+            }
+        }
+        i = i + 1
+    }
+    if hasdata == 1 { rows = rows + 1 }
+    return rows
+}
+
+// csv_parse(mem ptr dp, len): RFC 4180 field walk; FNV-1a 64 fold over every
+// field byte plus a field/row separator mixing. Returns the fold.
+export func csv_parse(dp, len) {
+    h := 0xcbf29ce484222325
+    inq := 0
+    i := 0
+    for i < len {
+        c := peek_u8(dp, i)
+        emit := 1
+        if inq == 1 {
+            if c == 34 {
+                if i + 1 < len && peek_u8(dp, i + 1) == 34 {
+                    i = i + 1
+                    c = 34
+                } else {
+                    inq = 0
+                    emit = 0
+                }
+            }
+        } else {
+            if c == 34 {
+                inq = 1
+                emit = 0
+            }
+        }
+        if emit == 1 {
+            h = (h ^ c) * 1099511628211
+        }
+        i = i + 1
+    }
+    return h
+}
+
+func nm_match(dp, i, len, word) {
+    wlen := peek_u8(16, word)
+    if i + wlen > len { return 0 }
+    j := 0
+    for j < wlen {
+        if peek_u8(dp, i + j) != peek_u8(16, word + 1 + j) { return 0 }
+        j = j + 1
+    }
+    return wlen
+}
+
+// teddy(mem ptr dp, len): 16 fixed needles, count positions where any needle
+// matches (longest match wins the position). Needles are embedded as packed
+// little-endian bytes — runtime-free data.
+export func teddy(dp, len) {
+    lit := 40960
+    poke_i64(16, lit + 0, 3198802998975621236)
+    poke_i64(16, lit + 8, 3203019656133045865)
+    poke_i64(16, lit + 16, 3203010924465251688)
+    poke_i64(16, lit + 24, 3202744769637019502)
+    poke_i64(16, lit + 32, 8388366813769066612)
+    poke_i64(16, lit + 40, 7362371049958681704)
+    poke_i64(16, lit + 48, 8316293035087196018)
+    poke_i64(16, lit + 56, 7311361419963298860)
+    poke_i64(16, lit + 64, 111524985988466)
+    poke_u8(16, lit + 70, 0)
+    slots := 2048
+    wcount := 0
+    curstart := lit
+    idx := 0
+    done := 0
+    slotp := slots
+    for done == 0 {
+        ch := peek_u8(16, lit + idx)
+        if ch == 44 || ch == 0 {
+            wlen := lit + idx - curstart
+            poke_u8(16, slotp, wlen)
+            j := 0
+            for j < wlen {
+                poke_u8(16, slotp + 1 + j, peek_u8(16, curstart + j))
+                j = j + 1
+            }
+            slotp = slotp + 12
+            wcount = wcount + 1
+            curstart = lit + idx + 1
+            if ch == 0 { done = 1 }
+        }
+        idx = idx + 1
+        if idx > 4096 { done = 1 }
+    }
+    count := 0
+    i := 0
+    for i < len {
+        best := 0
+        s := 0
+        for s < wcount {
+            w := slots + s * 12
+            m := nm_match(dp, i, len, w)
+            if m > best { best = m }
+            s = s + 1
+        }
+        if best > 0 {
+            count = count + 1
+            i = i + best - 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+// json_ndjson(mem ptr dp, len): scan newline-delimited flat JSON objects,
+// accumulate: for every "key": number pair fold key bytes and the number's
+// integer value into an FNV checksum. Returns fold.
+export func json_ndjson(dp, len) {
+    h := 0xcbf29ce484222325
+    nnums := 0
+    i := 0
+    for i < len {
+        c := peek_u8(dp, i)
+        if c == 34 {
+            // possible key: scan string
+            j := i + 1
+            keyh := 0xcbf29ce484222325
+            closed := 0
+            for j < len && closed == 0 {
+                kc := peek_u8(dp, j)
+                if kc == 34 {
+                    closed = 1
+                } else {
+                    keyh = (keyh ^ kc) * 1099511628211
+                    j = j + 1
+                }
+            }
+            // check for colon after optional spaces
+            k := j + 1
+            for k < len && peek_u8(dp, k) == 32 { k = k + 1 }
+            if k < len && peek_u8(dp, k) == 58 {
+                k = k + 1
+                for k < len && peek_u8(dp, k) == 32 { k = k + 1 }
+                if k < len {
+                    nc := peek_u8(dp, k)
+                    if (nc >= 48 && nc <= 57) || nc == 45 {
+                        neg := 0
+                        if nc == 45 { neg = 1; k = k + 1 }
+                        v := 0
+                        frac := 0
+                        fdigits := 0
+                        for k < len {
+                            dc := peek_u8(dp, k)
+                            if dc >= 48 && dc <= 57 {
+                                v = v * 10 + (dc - 48)
+                                if frac == 1 { fdigits = fdigits + 1 }
+                                k = k + 1
+                            } else {
+                                if dc == 46 { frac = 1; k = k + 1 } else { break }
+                            }
+                        }
+                        if neg == 1 { v = 0 - v }
+                        h = (h ^ keyh) * 1099511628211
+                        h = (h ^ v) * 1099511628211
+                        nnums = nnums + 1
+                        i = k
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    h = (h ^ nnums) * 1099511628211
+    return h
+}

@@ -1,0 +1,269 @@
+// blake3.src — BLAKE3 one-shot hashing over wasm linear memory, implemented
+// from the public BLAKE3 spec (7-round compression, 1024-byte chunks, binary
+// parent tree). Freestanding-safe. Scratch layout (offsets into mem):
+//   4096: compression state (16 i64) + block words (16 i64) => 256 bytes
+//   8192: chaining-value stack for the tree merge (needs 64 * nchunks bytes;
+//         4 MiB input = 4096 chunks = 256 KiB, so the tree buffer lives at
+//         offset 1048576 and up)
+
+func b3_rotr(x, n) {
+    return ushr(x & 4294967295, n) | ((x << (32 - n)) & 4294967295)
+}
+
+func b3_w32(x) {
+    return x & 4294967295
+}
+
+func b3_iv(mem, off) {
+    poke_i64(mem, off, 1779033703)
+    poke_i64(mem, off + 8, 3144134277)
+    poke_i64(mem, off + 16, 1013904242)
+    poke_i64(mem, off + 24, 2773480762)
+    poke_i64(mem, off + 32, 1359893119)
+    poke_i64(mem, off + 40, 2600822924)
+    poke_i64(mem, off + 48, 528734635)
+    poke_i64(mem, off + 56, 1541459225)
+    return 0
+}
+
+func b3_g(mem, st, a, b, c, d, x, y) {
+    va := (peek_i64(mem, st + a * 8) + peek_i64(mem, st + b * 8) + x) & 4294967295
+    poke_i64(mem, st + a * 8, va)
+    vd := b3_rotr(peek_i64(mem, st + d * 8) ^ va, 16)
+    poke_i64(mem, st + d * 8, vd)
+    vc := (peek_i64(mem, st + c * 8) + vd) & 4294967295
+    poke_i64(mem, st + c * 8, vc)
+    vb := b3_rotr(peek_i64(mem, st + b * 8) ^ vc, 12)
+    poke_i64(mem, st + b * 8, vb)
+    va = (peek_i64(mem, st + a * 8) + vb + y) & 4294967295
+    poke_i64(mem, st + a * 8, va)
+    vd = b3_rotr(peek_i64(mem, st + d * 8) ^ va, 8)
+    poke_i64(mem, st + d * 8, vd)
+    vc = (peek_i64(mem, st + c * 8) + vd) & 4294967295
+    poke_i64(mem, st + c * 8, vc)
+    vb = b3_rotr(peek_i64(mem, st + b * 8) ^ vc, 7)
+    poke_i64(mem, st + b * 8, vb)
+    return 0
+}
+
+// b3_compress: cv at cvoff (8 i64), block bytes at boff (64 bytes, zero-padded),
+// counter, block_len, flags. Writes 16 output words as i64 at mem[outoff..].
+func b3_compress(mem, cvoff, boff, counter, blen, flags, outoff) {
+    st := 4096
+    i := 0
+    for i < 8 {
+        poke_i64(mem, st + i * 8, peek_i64(mem, cvoff + i * 8))
+        i = i + 1
+    }
+    poke_i64(mem, st + 64, 1779033703)
+    poke_i64(mem, st + 72, 3144134277)
+    poke_i64(mem, st + 80, 1013904242)
+    poke_i64(mem, st + 88, 2773480762)
+    poke_i64(mem, st + 96, counter & 4294967295)
+    poke_i64(mem, st + 104, ushr(counter, 32) & 4294967295)
+    poke_i64(mem, st + 112, blen)
+    poke_i64(mem, st + 120, flags)
+    // load message words
+    mw := 4096 + 256
+    i = 0
+    for i < 16 {
+        v := peek_u8(mem, boff + i * 4) | (peek_u8(mem, boff + i * 4 + 1) << 8) | (peek_u8(mem, boff + i * 4 + 2) << 16) | (peek_u8(mem, boff + i * 4 + 3) << 24)
+        poke_i64(mem, mw + i * 8, v)
+        i = i + 1
+    }
+    // 7 rounds with message permutation
+    pm := 4096 + 384
+    // initial permuted-order copy area unused on round 0
+    round := 0
+    for round < 7 {
+        b3_g(mem, st, 0, 4, 8, 12, peek_i64(mem, mw + 0), peek_i64(mem, mw + 8))
+        b3_g(mem, st, 1, 5, 9, 13, peek_i64(mem, mw + 16), peek_i64(mem, mw + 24))
+        b3_g(mem, st, 2, 6, 10, 14, peek_i64(mem, mw + 32), peek_i64(mem, mw + 40))
+        b3_g(mem, st, 3, 7, 11, 15, peek_i64(mem, mw + 48), peek_i64(mem, mw + 56))
+        b3_g(mem, st, 0, 5, 10, 15, peek_i64(mem, mw + 64), peek_i64(mem, mw + 72))
+        b3_g(mem, st, 1, 6, 11, 12, peek_i64(mem, mw + 80), peek_i64(mem, mw + 88))
+        b3_g(mem, st, 2, 7, 8, 13, peek_i64(mem, mw + 96), peek_i64(mem, mw + 104))
+        b3_g(mem, st, 3, 4, 9, 14, peek_i64(mem, mw + 112), peek_i64(mem, mw + 120))
+        // permute message for next round: (2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8)
+        i = 0
+        for i < 16 {
+            poke_i64(mem, pm + i * 8, peek_i64(mem, mw + i * 8))
+            i = i + 1
+        }
+        poke_i64(mem, mw + 0, peek_i64(mem, pm + 16))
+        poke_i64(mem, mw + 8, peek_i64(mem, pm + 48))
+        poke_i64(mem, mw + 16, peek_i64(mem, pm + 24))
+        poke_i64(mem, mw + 24, peek_i64(mem, pm + 80))
+        poke_i64(mem, mw + 32, peek_i64(mem, pm + 56))
+        poke_i64(mem, mw + 40, peek_i64(mem, pm + 0))
+        poke_i64(mem, mw + 48, peek_i64(mem, pm + 32))
+        poke_i64(mem, mw + 56, peek_i64(mem, pm + 104))
+        poke_i64(mem, mw + 64, peek_i64(mem, pm + 8))
+        poke_i64(mem, mw + 72, peek_i64(mem, pm + 88))
+        poke_i64(mem, mw + 80, peek_i64(mem, pm + 96))
+        poke_i64(mem, mw + 88, peek_i64(mem, pm + 40))
+        poke_i64(mem, mw + 96, peek_i64(mem, pm + 72))
+        poke_i64(mem, mw + 104, peek_i64(mem, pm + 112))
+        poke_i64(mem, mw + 112, peek_i64(mem, pm + 120))
+        poke_i64(mem, mw + 120, peek_i64(mem, pm + 64))
+        round = round + 1
+    }
+    i = 0
+    for i < 8 {
+        poke_i64(mem, outoff + i * 8, peek_i64(mem, st + i * 8) ^ peek_i64(mem, st + (i + 8) * 8))
+        i = i + 1
+    }
+    for i < 8 {
+        poke_i64(mem, outoff + (i + 8) * 8, peek_i64(mem, st + (i + 8) * 8) ^ peek_i64(mem, cvoff + i * 8))
+        i = i + 1
+    }
+    return 0
+}
+
+// b3_chunk_cv computes the chaining value of chunk index cidx covering
+// mem[dp..dp+clen) (clen <= 1024) into mem[outoff..outoff+64) as 8 i64 words.
+// If root == 1, the final block is compressed with the ROOT flag and the full
+// 16 output words are written (128 bytes) instead.
+func b3_chunk_cv(mem, dp, clen, cidx, outoff, root) {
+    cv := 4096 + 512
+    b3_iv(mem, cv)
+    nb := (clen + 63) / 64
+    if nb == 0 { nb = 1 }
+    out := 4096 + 640
+    b := 0
+    for b < nb {
+        // zero-pad block into scratch at 4096+768
+        blk := 4096 + 768
+        i := 0
+        for i < 64 {
+            poke_u8(mem, blk + i, 0)
+            i = i + 1
+        }
+        blen := clen - b * 64
+        if blen > 64 { blen = 64 }
+        i = 0
+        for i < blen {
+            poke_u8(mem, blk + i, peek_u8(mem, dp + b * 64 + i))
+            i = i + 1
+        }
+        flags := 0
+        if b == 0 { flags = flags | 1 }
+        if b == nb - 1 { flags = flags | 2 }
+        if root == 1 && b == nb - 1 { flags = flags | 8 }
+        b3_compress(mem, cv, blk, cidx, blen, flags, out)
+        if b < nb - 1 {
+            i = 0
+            for i < 8 {
+                poke_i64(mem, cv + i * 8, peek_i64(mem, out + i * 8))
+                i = i + 1
+            }
+        }
+        b = b + 1
+    }
+    // final compress output -> outoff
+    nw := 8
+    if root == 1 { nw = 16 }
+    i := 0
+    for i < nw {
+        poke_i64(mem, outoff + i * 8, peek_i64(mem, out + i * 8))
+        i = i + 1
+    }
+    return 0
+}
+
+// b3_parent compresses two child CVs (32 bytes each as 8 i64 words at aoff,
+// boff) with the PARENT flag into outoff (8 words, or 16 when root == 1).
+func b3_parent(mem, aoff, boff, outoff, root) {
+    cv := 4096 + 512
+    b3_iv(mem, cv)
+    blk := 4096 + 768
+    // parent block = 64 bytes: the two CVs as little-endian u32s
+    i := 0
+    for i < 16 {
+        v := 0
+        if i < 8 { v = peek_i64(mem, aoff + i * 8) } else { v = peek_i64(mem, boff + (i - 8) * 8) }
+        poke_u8(mem, blk + i * 4, v & 255)
+        poke_u8(mem, blk + i * 4 + 1, ushr(v, 8) & 255)
+        poke_u8(mem, blk + i * 4 + 2, ushr(v, 16) & 255)
+        poke_u8(mem, blk + i * 4 + 3, ushr(v, 24) & 255)
+        i = i + 1
+    }
+    flags := 4
+    if root == 1 { flags = flags | 8 }
+    out := 4096 + 640
+    b3_compress(mem, cv, blk, 0, 64, flags, out)
+    nw := 8
+    if root == 1 { nw = 16 }
+    i = 0
+    for i < nw {
+        poke_i64(mem, outoff + i * 8, peek_i64(mem, out + i * 8))
+        i = i + 1
+    }
+    return 0
+}
+
+// blake3_hash mem[dp..dp+len) -> 32-byte digest at mem[op.. Tree-CV scratch
+// lives at offset 1048576 (1 MiB) within mem — callers must place input and
+// output clear of it or size memory accordingly.
+func blake3_hash(mem, dp, len, op) {
+    treebase := 1048576
+    nchunks := (len + 1023) / 1024
+    if nchunks == 0 { nchunks = 1 }
+    if nchunks == 1 {
+        clen := len
+        b3_chunk_cv(mem, dp, clen, 0, 4096 + 896, 1)
+        // serialize first 8 words little-endian
+        i := 0
+        for i < 8 {
+            v := peek_i64(mem, 4096 + 896 + i * 8)
+            poke_u8(mem, op + i * 4, v & 255)
+            poke_u8(mem, op + i * 4 + 1, ushr(v, 8) & 255)
+            poke_u8(mem, op + i * 4 + 2, ushr(v, 16) & 255)
+            poke_u8(mem, op + i * 4 + 3, ushr(v, 24) & 255)
+            i = i + 1
+        }
+        return 0
+    }
+    c := 0
+    for c < nchunks {
+        clen := len - c * 1024
+        if clen > 1024 { clen = 1024 }
+        b3_chunk_cv(mem, dp + c * 1024, clen, c, treebase + c * 64, 0)
+        c = c + 1
+    }
+    count := nchunks
+    for count > 1 {
+        half := count / 2
+        i := 0
+        for i < half {
+            lastmerge := 0
+            if count == 2 { lastmerge = 1 }
+            b3_parent(mem, treebase + i * 128, treebase + i * 128 + 64, treebase + i * 64, lastmerge)
+            i = i + 1
+        }
+        if count % 2 == 1 {
+            // carry the odd cv down unchanged
+            src := treebase + (count - 1) * 64
+            dst := treebase + half * 64
+            j := 0
+            for j < 8 {
+                poke_i64(mem, dst + j * 8, peek_i64(mem, src + j * 8))
+                j = j + 1
+            }
+            count = half + 1
+        } else {
+            count = half
+        }
+    }
+    // root words are at treebase (16 words when final merge had ROOT)
+    i := 0
+    for i < 8 {
+        v := peek_i64(mem, treebase + i * 8)
+        poke_u8(mem, op + i * 4, v & 255)
+        poke_u8(mem, op + i * 4 + 1, ushr(v, 8) & 255)
+        poke_u8(mem, op + i * 4 + 2, ushr(v, 16) & 255)
+        poke_u8(mem, op + i * 4 + 3, ushr(v, 24) & 255)
+        i = i + 1
+    }
+    return 0
+}

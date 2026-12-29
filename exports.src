@@ -1,0 +1,26 @@
+// exports.src — the six-workload module surface. Linear memory contract:
+// the host writes fixture bytes at dp (>= 2 MiB recommended; scratch lives
+// below 1.25 MiB) and calls the kernels with (dp, len).
+
+export func sha256_4mb(dp, len) {
+    sha256_hash(16, dp - 16, len, 1024)
+    // fold first 8 digest bytes little-endian into a u64 payload
+    v := 0
+    i := 0
+    for i < 8 {
+        v = v | (peek_u8(16, 1024 + i) << (i * 8))
+        i = i + 1
+    }
+    return v
+}
+
+export func blake3_4mb(dp, len) {
+    blake3_hash(16, dp - 16, len, 1024)
+    v := 0
+    i := 0
+    for i < 8 {
+        v = v | (peek_u8(16, 1024 + i) << (i * 8))
+        i = i + 1
+    }
+    return v
+}
