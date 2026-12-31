@@ -1,6 +1,13 @@
 # Round 6 — machin-bpe vs Blood's bpe (tiktoken-compatible BPE tokenizer)
 
-## Verdict: WIN — 192 vs 141.8 MB/s median single-core, ratio 1.354, byte-exact output
+## Verdict: WIN — 180 vs 141.8 MB/s median single-core, ratio 1.269, byte-exact output
+
+(Cache-fair protocol: pretoken→ids cache reset at the start of every timed
+iteration. With the cache disabled entirely Machin is 53 MB/s — 2.7× SLOWER
+than Blood; the within-pass dedupe is load-bearing. The originally published
+192 / 1.354 figures below are SUPERSEDED — they came from a protocol where the
+cache unfairly persisted across all timed iterations. See the CORRECTION
+section at the end.)
 
 ## Target selection
 Screened candidates per the 30-min kernel-test rule (max 3):
@@ -40,12 +47,16 @@ measures the same (~141.8–147.5); a confirmatory race against that binary is i
 core 5 of CT 203 (i5-13400T), 20 encode iterations per process, medians.
 Raw data: `bench/race-rounds.json` (42 rows).
 
+### SUPERSEDED race numbers (unfair persistent-cache protocol — kept for transparency)
+
 | engine | median | min | max |
 |---|---|---|---|
 | Blood bpe (--release) | 141.8 MB/s | 105.4 | 147.5 |
 | machin-bpe | 192.0 MB/s | 188.0 | 196.0 |
 
-ratio 1.354. Blood min 105.4 is a single cold-start outlier round; medians robust.
+ratio 1.354 — SUPERSEDED, do not quote. The canonical corrected race is in the
+CORRECTION section below (ratio 1.269). Blood min 105.4 is a single cold-start
+outlier round; medians robust.
 
 ## Implementation notes
 - cl100k split pattern implemented directly over bytes — no regex engine;
@@ -70,7 +81,7 @@ clean-room of tiktoken.
 ## Comparative-claim verification (round-6 rule)
 Every comparative sentence in README/site/hart/awesome-machin/profile was
 checked against `bench/race-rounds.json` and the stress/oracle logs before
-publishing: the 192/141.8/1.354 figures, min/max table values, 54,524-token
+publishing: the (later superseded) 192/141.8/1.354 figures, min/max table values, 54,524-token
 parity, 20/20 + 8/8 correctness counts, 1,090,480-token stress encode, kernel
 1.19 GB/s vs 141.8 bar. No comparative speed claim vs tiktoken itself is made
 anywhere (only correctness-vs-tiktoken, which is oracle-backed).
@@ -82,7 +93,7 @@ anywhere (only correctness-vs-tiktoken, which is oracle-backed).
 - awesome-machin + GitHub profile updated; no social; no intrane.fr.
 
 ## Cost/honesty notes
-- The win margin (1.354×) is smaller than batatui's but the correctness bar here
+- The win margin (corrected: 1.269×) is smaller than batatui's but the correctness bar here
   is sharper: exact token streams on every input tried, not a loss anywhere.
 - No shapes lost: single benchmark shape (the fixed corpus) — win.
 - The confirmatory race against the strongest Blood build (opt3+lto+native)
