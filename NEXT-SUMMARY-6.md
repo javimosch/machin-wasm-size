@@ -87,3 +87,37 @@ anywhere (only correctness-vs-tiktoken, which is oracle-backed).
 - No shapes lost: single benchmark shape (the fixed corpus) — win.
 - The confirmatory race against the strongest Blood build (opt3+lto+native)
   is included in bench/ as race2-rounds.json.
+
+## CORRECTION (owner review, same day): cache fairness
+
+The owner caught that the pretoken→ids cache persisted across the warmup and all
+20 timed iterations over the same corpus — timed runs were mostly cache hits,
+and Blood has no such cache. Corrected canonical protocol: cache reset at the
+start of every timed iteration (no cross-iteration state), re-raced same
+protocol (21 alternating pinned rounds vs the strongest Blood build):
+
+| engine | median | min | max |
+|---|---|---|---|
+| Blood bpe (--opt 3 --lto full, BLOOD_CPU=native) | 141.8 MB/s | 127.1 | 147.5 |
+| machin-bpe cache-reset-per-iteration | 180.0 MB/s | 164.0 | 184.0 |
+
+**Corrected verdict: still a WIN but ratio 1.269, not 1.354.** Raw data:
+bench/race3-rounds.json. The persistent-cache race data is kept in repo labeled
+as superseded/unfair.
+
+Full cache-mode disclosure (CT 203, pinned):
+- cache reset per iteration: 180 MB/s — 1.27× faster than Blood
+- cache disabled entirely: 53 MB/s — 2.7× SLOWER than Blood (the merge engine
+  itself is much slower than Blood's; the within-pass dedupe is load-bearing)
+- first-pass single-shot cold cache on fresh 3.69MB input: machin 167-175 vs
+  blood 131.7-136.6 MB/s — win holds for genuinely cold encoding too
+
+vs tiktoken itself (python 0.12.0, Rust core, same machine/core): 16.5 MB/s
+median — Blood 8.6× faster (consistent with their published 6-9× claim),
+machin 10.9× faster. Context, not criticism (general python library).
+
+All surfaces corrected and live-verified: README, site, hart v3, awesome-machin,
+profile, this summary. Lesson carried forward: benchmark-state that survives
+across timed iterations is a fairness violation even when it is a legitimate
+implementation technique — always reset or disclose, and publish the
+feature-disabled number next to the headline.
